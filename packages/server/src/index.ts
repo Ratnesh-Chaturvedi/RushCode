@@ -6,6 +6,7 @@ import * as Sentry from "@sentry/hono/bun";
 import chat from "./routes/chat";
 import auth from "./routes/auth";
 import { requireAuth } from "./middleware/require-auth";
+import billing from "./routes/billing"
 
 const app = new Hono();
 
@@ -55,11 +56,14 @@ app.onError((error, c) => {
 
 app.use("/sessions/*",requireAuth)
 app.use("/chat/*",requireAuth)
+app.use("/billing/checkout",requireAuth)
+app.use("/billing/portal",requireAuth)
 
 const routes = app
   .route("/sessions", sessions)
   .route("/chat", chat)
-  .route("/auth", auth);
+  .route("/auth", auth)
+  .route("/billing",billing)
 
 export type AppType = typeof routes;
 

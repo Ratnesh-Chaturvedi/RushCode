@@ -15,7 +15,12 @@ import {
 import { isSupportedChatModel, resolveChatModel } from "../lib/models";
 import { createTools } from "../tools";
 import { buildSystemPrompt } from "../system-prompt";
-import { AuthenticatedEnv } from "../middleware/require-auth";
+import  type { AuthenticatedEnv } from "../middleware/require-auth";
+import { requireCreditsBalance } from "../middleware/require-credits-balance";
+import { calculateCreditsForUsage } from "../lib/credits";
+import { ingestAiUsage } from "../lib/polar";
+import type { LanguageModelUsage } from "ai";
+
 
 const submitSchema = z.object({
   content: z.string(),
@@ -70,6 +75,7 @@ function getResumableUserMessage(
 
 type StreamParams = {
   sessionId: string;
+  userId:string,
   model: string;
   history: { role: "user" | "assistant"; content: string }[];
   mode: Mode;
@@ -77,15 +83,21 @@ type StreamParams = {
   cwd: string | null;
 };
 
+type IngestUsageForMessageParams = {
+  messageId: string;
+  status: "complete" | "interrupted";
+};
+
 async function StreamAIResponse(
   stream: Parameters<Parameters<typeof streamSSE>[1]>[0],
   params: StreamParams,
 ) {
-  const { sessionId, model, history, mode, abortController, cwd } = params;
+  const { sessionId,userId, model, history, mode, abortController, cwd } = params;
   const startTime = Date.now();
   const resolveModel = resolveChatModel(model);
   const parts: MessagePart[] = [];
   const tools = cwd ? createTools(cwd, mode) : undefined;
+  let completedUsage: LanguageModelUsage | null = null;
 
   const persistInterruptedMessage = async () => {
     const fullText = parts
@@ -99,7 +111,7 @@ async function StreamAIResponse(
 
     const elapsedMs = Date.now() - startTime;
 
-    await db.message.create({
+  return db.message.create({
       data: {
         sessionId,
         role: "ASSISTANT",
@@ -113,12 +125,49 @@ async function StreamAIResponse(
     });
   };
 
+  
+  const ingestUsageForMessage = async ({ messageId, status }: IngestUsageForMessageParams) => {
+    if (!completedUsage) return;
+
+    try {
+      const billableUsage = calculateCreditsForUsage({
+        provider: resolveModel.provider,
+        model: resolveModel.modelId,
+        usage: completedUsage,
+      });
+
+      await ingestAiUsage({
+        externalCustomerId: userId,
+        eventId: `chat-message:${messageId}`,
+        credits: billableUsage.credits,
+      });
+    } catch (error) {
+      console.error("Failed to ingest Polar AI usage for chat message", {
+        error,
+        sessionId,
+        messageId,
+        userId,
+      });
+    }
+  };
+
+  const persistInterruptedMessageAndUsage = async () => {
+    const interruptedMessage = await persistInterruptedMessage();
+    if (!interruptedMessage) return;
+
+    await ingestUsageForMessage({
+      messageId: interruptedMessage.id,
+      status: "interrupted",
+    });
+  };
+
+
   try {
     const result = aiStreamText({
       model: resolveModel.model,
       messages: history,
-      abortSignal: abortController.signal,
       providerOptions: resolveModel.providerOptions,
+      abortSignal: abortController.signal,
       instructions: buildSystemPrompt({ cwd, mode }),
       tools,
       stopWhen: tools ? stepCountIs(50) : undefined,
@@ -128,6 +177,9 @@ async function StreamAIResponse(
         delayInMs: 12,
         chunking: "word",
       }),
+      onFinish(event){
+        completedUsage=event.totalUsage
+      }
     });
 
     for await (const part of result.stream) {
@@ -216,7 +268,7 @@ async function StreamAIResponse(
       }
     }
     if (stream.aborted || abortController.signal.aborted) {
-      await persistInterruptedMessage();
+      await persistInterruptedMessageAndUsage();
       return;
     }
 
@@ -242,6 +294,13 @@ async function StreamAIResponse(
         duration: Math.round(elapsedMs / 1000),
       },
     });
+
+    await ingestUsageForMessage({
+      messageId:assistantMessage.id,
+      status:"complete"
+    })
+
+
     const doneEvent: ChatStreamEvent = {
       type: "done",
       messageId: assistantMessage.id,
@@ -250,7 +309,7 @@ async function StreamAIResponse(
     await stream.writeSSE({ event: "done", data: JSON.stringify(doneEvent) });
   } catch (error) {
     if (abortController.signal.aborted) {
-      await persistInterruptedMessage();
+      await persistInterruptedMessageAndUsage();
       return;
     }
     const message = error instanceof Error ? error.message : String(error);
@@ -323,6 +382,7 @@ const app = new Hono<AuthenticatedEnv>()
           try {
             await StreamAIResponse(stream, {
               sessionId,
+              userId,
               model: resumableMessage.model,
               history,
               cwd:session.cwd,
@@ -348,7 +408,7 @@ const app = new Hono<AuthenticatedEnv>()
       throw error;
     }
   })
-  .post("/:sessionId", submitValidator, async (c) => {
+  .post("/:sessionId",requireCreditsBalance, submitValidator, async (c) => {
     const sessionId = c.req.param("sessionId");
     const userId=c.get("userId")
     const session = await db.session.findUnique({
@@ -392,6 +452,7 @@ const app = new Hono<AuthenticatedEnv>()
 
         await StreamAIResponse(stream, {
           sessionId,
+          userId,
           model: data.model,
           history,
           cwd:session.cwd,
